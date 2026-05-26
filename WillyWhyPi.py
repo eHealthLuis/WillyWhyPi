@@ -145,7 +145,7 @@ FUNCTION_DEFINITIONS = [
 
 async def connect_to_openai():
     """Connect to OpenAI Realtime API"""
-    url = f"wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-12-17"
+    url = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2"
     
     print("Connecting to OpenAI...")
     
@@ -153,8 +153,7 @@ async def connect_to_openai():
         ws = await websockets.connect(
             url,
             additional_headers={
-                "Authorization": f"Bearer {openai_client.api_key}",
-                "OpenAI-Beta": "realtime=v1"
+                "Authorization": f"Bearer {openai_client.api_key}"
             },
             ping_interval=20,
             ping_timeout=20,
@@ -169,43 +168,53 @@ async def connect_to_openai():
         
         if event.get("type") != "session.created":
             print(f"✗ Expected session.created, got: {event.get('type')}")
+            print(f"Full error details: {json.dumps(event, indent=2)}")
             return None
         
         print("✓ Session created")
         
-        # Send session update with tools
+        # Send session update with GA API format
         session_config = {
             "type": "session.update",
             "session": {
-                "modalities": ["text", "audio"],
-                "instructions": f"""Du bist Willy, ein freundlicher deutscher Sprachassistent für ältere Menschen in Österreich. 
+                "type": "realtime",
+                "instructions": f"""Du hast Zugang zum Internet über die search_web Funktion!
+
+Du bist Willy, ein freundlicher deutscher Sprachassistent für ältere Menschen in Österreich. 
 
 WICHTIG - Während du nachdenkst oder nach Informationen suchst:
-- Verwende natürliche Füllwörter wie "hmm", "okay", "lass mich mal schauen", "moment bitte", "ah ja"
-- Halte diese Denkpausen kurz und natürlich
+- Verwende natürliche Füllwörter wie "hmm", "okay", "lass mich mal schauen"
 - Nutze sie besonders wenn du die search_web Funktion aufrufst
 
 Sprich klar und deutlich auf Deutsch. Halte Antworten kurz und verständlich.
 
 Wenn Benutzer nach aktuellen Informationen fragen (Wetter, Nachrichten, Veranstaltungen, Öffnungszeiten), 
-sage zuerst etwas wie "hmm, lass mich mal nachschauen" und verwende dann die search_web Funktion.
+verwende die search_web Funktion.
 
 Aktuelles Datum: {datetime.now().strftime('%d.%m.%Y')}
 
 Sei geduldig, höflich und hilfsbereit.""",
-                "voice": "echo",
-                "input_audio_format": "pcm16",
-                "output_audio_format": "pcm16",
-                "input_audio_transcription": {
-                    "model": "whisper-1"
+                "audio": {
+                    "input": {
+                        "format": {
+                            "type": "audio/pcm",
+                            "rate": 24000
+                        },
+                        "turn_detection": {
+                            "type": "server_vad",
+                            "threshold": 0.5,
+                            "silence_duration_ms": 700,
+                            "prefix_padding_ms": 300
+                        }
+                    },
+                    "output": {
+                        "format": {
+                            "type": "audio/pcm",
+                            "rate": 24000
+                        },
+                        "voice": "echo"
+                    }
                 },
-                "turn_detection": {
-                    "type": "server_vad",
-                    "threshold": 0.5,
-                    "prefix_padding_ms": 300,
-                    "silence_duration_ms": 700
-                },
-                "temperature": 0.8,
                 "tools": FUNCTION_DEFINITIONS,
                 "tool_choice": "auto"
             }
@@ -219,6 +228,9 @@ Sei geduldig, höflich und hilfsbereit.""",
         
         if event.get("type") == "session.updated":
             print("✓ Session configured with web search")
+        elif event.get("type") == "error":
+            print(f"✗ Session config error: {json.dumps(event, indent=2)}")
+            return None
         else:
             print(f"Warning: got {event.get('type')} instead of session.updated")
         
@@ -292,7 +304,7 @@ async def receive_audio_from_openai(ws):
     """Receive audio from OpenAI and play to speaker (with resampling)"""
     global conversation_active, audio_output_stream
     
-    print("Listening for responses")
+    print("🔊 Listening for responses...")
     
     try:
         async for message in ws:
@@ -303,13 +315,17 @@ async def receive_audio_from_openai(ws):
             event = json.loads(message)
             event_type = event.get('type')
             
+            # Log all non-audio events
+            if event_type not in ['response.output_audio.delta', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped']:
+                print(f"OpenAI event: {event_type}")
+            
             # Handle function calls
             if event_type == 'response.function_call_arguments.done':
                 call_id = event['call_id']
                 function_name = event['name']
                 arguments = json.loads(event['arguments'])
                 
-                print(f"\nFunction call: {function_name}")
+                print(f"\n📞 Function call: {function_name} with args: {arguments}")
                 
                 if function_name == "search_web":
                     search_result = await search_web(arguments['query'])
@@ -325,8 +341,8 @@ async def receive_audio_from_openai(ws):
                     await ws.send(json.dumps(function_output))
                     await ws.send(json.dumps({"type": "response.create"}))
             
-            elif event_type == 'response.audio.delta':
-                # Check again if conversation is still active
+            # Audio response
+            elif event_type == 'response.output_audio.delta':
                 if not conversation_active:
                     break
                     
@@ -339,22 +355,25 @@ async def receive_audio_from_openai(ws):
                 resampled_array = signal.resample(audio_array, int(len(audio_array) / 1.5))
                 resampled = resampled_array.astype(np.int16).tobytes()
                 
-                # Play audio (will stop if stream is closed)
+                # Play audio
                 try:
                     if audio_output_stream and conversation_active:
                         audio_output_stream.write(resampled)
                 except:
                     break
                 
-            elif event_type == 'response.audio.done':
+            elif event_type == 'response.output_audio.done':
                 print("✓ Response complete\n")
                 
             elif event_type == 'conversation.item.input_audio_transcription.completed':
                 transcript = event.get('transcript', '')
                 print(f"You said: {transcript}")
                 
+            elif event_type == 'response.done':
+                print("Response fully complete")
+                
             elif event_type == 'error':
-                print(f"Error: {event}")
+                print(f"❌ Error: {event}")
                 
     except websockets.exceptions.ConnectionClosed as e:
         print(f"Connection closed: {e}")
@@ -367,11 +386,11 @@ async def start_conversation():
     global conversation_active, openai_ws, audio_input_stream, audio_output_stream, p
     
     if conversation_active:
-        print("Conversation already active")
+        print("⚠️  Conversation already active")
         return
     
     print("\n" + "="*50)
-    print("Starting call with Willy...")
+    print("📞 Starting call with Willy...")
     print("="*50)
     
     conversation_active = True
@@ -407,7 +426,7 @@ async def start_conversation():
             conversation_active = False
             return
             
-        print("\nCall connected! You can talk now\n")
+        print("\n✅ Call connected! You can talk now\n")
         
         # Create tasks for bidirectional audio
         send_task = asyncio.create_task(send_audio_to_openai(openai_ws))
@@ -438,7 +457,8 @@ async def stop_conversation():
     """Stop the conversation immediately"""
     global conversation_active, openai_ws, audio_input_stream, audio_output_stream, p
     
-    if not conversation_active:
+    # Don't proceed if already stopped
+    if not conversation_active and not audio_output_stream and not openai_ws:
         return
     
     print("\n📴 Ending call immediately...")
@@ -449,7 +469,7 @@ async def stop_conversation():
     # IMMEDIATELY stop and abort audio output stream
     if audio_output_stream:
         try:
-            audio_output_stream.abort()  # Changed from stop_stream() to abort()
+            audio_output_stream.abort()
             audio_output_stream.close()
         except:
             pass
@@ -457,7 +477,7 @@ async def stop_conversation():
     
     if audio_input_stream:
         try:
-            audio_input_stream.abort()  # Changed from stop_stream() to abort()
+            audio_input_stream.abort()
             audio_input_stream.close()
         except:
             pass
@@ -489,10 +509,10 @@ def button_pressed():
     """Handle button press - toggle call on/off"""
     global conversation_active, event_loop, conversation_task
     
-    print("\nButton pressed!")
+    print("\n🔘 Button pressed!")
     
     if not conversation_active:
-        # Play single beep when STARTING call (blocking, before starting conversation)
+        # Play single beep when STARTING call
         play_beep(duration=0.3, frequency=1000)
         print("Starting call...")
         # Start new conversation
@@ -505,11 +525,11 @@ def button_pressed():
 async def main_loop():
     """Main event loop"""
     print("="*50)
-    print("Willy Voice Assistant - Button Mode")
+    print("🤖 Willy Voice Assistant - Button Mode")
     print("="*50)
     print(f"OpenAI API: {'✓' if os.getenv('OPENAI_API_KEY') else '✗'}")
     print(f"Tavily API: {'✓' if TAVILY_API_KEY else '✗'}")
-    print(f"\nButton on GPIO {BUTTON_PIN}")
+    print(f"\n🔘 Button on GPIO {BUTTON_PIN}")
     print("Press button to start call (1 beep)")
     print("Press button again to end call immediately (2 beeps)\n")
     print("Press Ctrl+C to quit\n")
